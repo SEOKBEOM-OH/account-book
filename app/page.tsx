@@ -1,68 +1,69 @@
-import Image from "next/image";
+import { Suspense } from "react";
+import { connection } from "next/server";
+import AccountBookForm from "./account-book-form";
+import { getExpenses } from "@/lib/expenses";
+
+function AccountBookFallback() {
+  return (
+    <div className="flex w-full max-w-2xl flex-col gap-10">
+      <section className="rounded-[28px] bg-white px-5 py-8 sm:px-8 sm:py-10">
+        <p className="text-sm font-medium text-[#6e6e73]">지출 기록</p>
+        <h2 className="mt-2 text-2xl font-semibold tracking-tight text-[#1d1d1f]">
+          오늘의 지출을 남겨 보세요
+        </h2>
+        <p className="mt-8 text-base text-[#6e6e73]">
+          지출 내역을 불러오고 있습니다.
+        </p>
+      </section>
+    </div>
+  );
+}
+
+// 한국 날짜 기준으로 오늘 날짜를 YYYY-MM-DD 형식으로 만듭니다.
+function getTodayInKorea() {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Seoul",
+  }).format(new Date());
+}
+
+async function AccountBookSection() {
+  // 요청이 들어온 뒤에 최신 지출 목록을 불러옵니다.
+  await connection();
+
+  let expenses;
+
+  try {
+    expenses = await getExpenses();
+  } catch {
+    return (
+      <p className="w-full max-w-2xl rounded-[28px] bg-white px-5 py-10 text-center text-base text-[#6e6e73] sm:px-8">
+        지출 내역을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.
+      </p>
+    );
+  }
+
+  return <AccountBookForm expenses={expenses} today={getTodayInKorea()} />;
+}
 
 export default function Home() {
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert h-5 w-[100px]"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the{" "}
-            <code className="rounded bg-black/[.06] px-1.5 py-0.5 font-mono text-[0.9em] dark:bg-white/[.08]">
-              page.tsx
-            </code>{" "}
-            file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
-        </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert h-[14px] w-4"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={14}
-            />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
-        </div>
+    <div className="flex min-h-full w-full flex-1 flex-col bg-[#f5f5f7]">
+      {/* 상단 제목: 장식 없이 타이포그래피로만 구성합니다. */}
+      <header className="mx-auto w-full max-w-2xl px-5 pb-2 pt-12 sm:px-6 sm:pt-20">
+        <p className="text-sm font-medium text-[#6e6e73]">나의 기록</p>
+        <h1 className="mt-3 text-[2.15rem] font-semibold leading-tight tracking-tight text-[#1d1d1f] min-[400px]:text-5xl">
+          나의 AI 가계부
+        </h1>
+        <p className="mt-4 max-w-md text-lg leading-8 text-[#6e6e73] sm:text-base sm:leading-7">
+          날짜, 금액, 내용을 입력하고 오늘의 지출을 간단하게 기록하세요.
+        </p>
+      </header>
+
+      {/* 중앙 입력 영역: 화면 너비에 맞춰 카드가 줄어듭니다. */}
+      <main className="mx-auto flex w-full max-w-2xl flex-1 items-start justify-center px-5 pb-16 pt-10 sm:px-6 sm:pb-24 sm:pt-12">
+        <Suspense fallback={<AccountBookFallback />}>
+          <AccountBookSection />
+        </Suspense>
       </main>
     </div>
   );
