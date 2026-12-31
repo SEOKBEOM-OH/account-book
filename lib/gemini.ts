@@ -73,13 +73,55 @@ function normalizeResult(value: unknown): LedgerAssistantResult {
   };
 }
 
+// 금액을 1,000원처럼 읽기 쉽게 바꿉니다.
+function formatWon(amount: number) {
+  return `${amount.toLocaleString("ko-KR")}원`;
+}
+
+// 지출 목록의 금액을 더합니다.
+function sumAmount(items: Expense[]) {
+  return items.reduce((sum, expense) => sum + expense.amount, 0);
+}
+
+// YYYY-MM-DD 날짜를 달력 기준으로 며칠 옮깁니다. 서버 시간대와 상관없이 같은 날짜가 나옵니다.
+function addDays(isoDate: string, days: number) {
+  const year = Number(isoDate.slice(0, 4));
+  const month = Number(isoDate.slice(5, 7));
+  const day = Number(isoDate.slice(8, 10));
+  return new Date(Date.UTC(year, month - 1, day + days)).toISOString().slice(0, 10);
+}
+
+// YYYY-MM-DD 날짜의 요일을 구합니다. 일요일은 0입니다.
+function getWeekday(isoDate: string) {
+  const year = Number(isoDate.slice(0, 4));
+  const month = Number(isoDate.slice(5, 7));
+  const day = Number(isoDate.slice(8, 10));
+  return new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+}
+
+// 오늘이 속한 달에서 몇 달 전/후의 YYYY-MM을 구합니다.
+function shiftMonth(today: string, delta: number) {
+  const year = Number(today.slice(0, 4));
+  const month = Number(today.slice(5, 7));
+  const shifted = new Date(Date.UTC(year, month - 1 + delta, 1));
+  const shiftedYear = shifted.getUTCFullYear();
+  const shiftedMonth = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+  return `${shiftedYear}-${shiftedMonth}`;
+}
+
+// YYYY-MM의 마지막 날을 YYYY-MM-DD로 구합니다.
+function lastDayOfMonth(yearMonth: string) {
+  const year = Number(yearMonth.slice(0, 4));
+  const month = Number(yearMonth.slice(5, 7));
+  return new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
+}
+
 // 저장된 지출을 모두 짧은 문장으로 바꿔 Gemini가 분석할 수 있게 합니다.
 function formatExpensesForPrompt(expenses: Expense[]) {
   if (expenses.length === 0) {
     return "저장된 지출이 아직 없습니다.\n합계: 0원";
   }
 
-  const totalAmount = expenses.reduce((sum, expense) => sum + expense.amount, 0);
   const lines = expenses
     .map(
       (expense) =>
@@ -87,22 +129,47 @@ function formatExpensesForPrompt(expenses: Expense[]) {
     )
     .join("\n");
 
-  return `${lines}\n합계: ${totalAmount}원`;
+  return `${lines}\n합계: ${sumAmount(expenses)}원`;
+}
+
+// 오늘 날짜를 기준으로 이번 달, 지난달, 어제, 지난주 범위를 만듭니다.
+function getDateContext(today: string) {
+  const day = getWeekday(today);
+  const daysFromMonday = day === 0 ? 6 : day - 1;
+  const thisMonday = addDays(today, -daysFromMonday);
+  const lastMonth = shiftMonth(today, -1);
+
+  return {
+    yesterday: addDays(today, -1),
+    monthStart: `${today.slice(0, 7)}-01`,
+    lastMonthStart: `${lastMonth}-01`,
+    lastMonthEnd: lastDayOfMonth(lastMonth),
+    lastWeekStart: addDays(thisMonday, -7),
+    lastWeekEnd: addDays(thisMonday, -1),
+  };
+}
+
+// 기간 안의 지출만 고릅니다.
+function filterByRange(expenses: Expense[], start: string, end: string) {
+  return expenses.filter(
+    (expense) => expense.date >= start && expense.date <= end,
+  );
 }
 
 // 질문 답변이 흔들리지 않도록 기간별, 항목별 합계를 미리 계산합니다.
 function formatExpenseSummary(expenses: Expense[], today: string) {
   const dates = getDateContext(today);
-  const sumBy = (items: Expense[]) =>
-    items.reduce((sum, expense) => sum + expense.amount, 0);
-
-  const thisMonth = expenses.filter(
-    (expense) => expense.date >= dates.monthStart && expense.date <= today,
+  const thisMonth = filterByRange(expenses, dates.monthStart, today);
+  const lastMonth = filterByRange(
+    expenses,
+    dates.lastMonthStart,
+    dates.lastMonthEnd,
   );
   const yesterday = expenses.filter((expense) => expense.date === dates.yesterday);
-  const lastWeek = expenses.filter(
-    (expense) =>
-      expense.date >= dates.lastWeekStart && expense.date <= dates.lastWeekEnd,
+  const lastWeek = filterByRange(
+    expenses,
+    dates.lastWeekStart,
+    dates.lastWeekEnd,
   );
 
   const byDescription = new Map<string, number>();
@@ -137,59 +204,89 @@ function formatExpenseSummary(expenses: Expense[], today: string) {
     foodKeywords.some((keyword) => expense.description.includes(keyword)),
   );
 
+  const formatItems = (items: Expense[]) =>
+    items.length
+      ? items
+          .map((expense) => `${expense.description} ${expense.amount}원`)
+          .join(", ")
+      : "없음";
+
   return [
-    `전체 합계: ${sumBy(expenses)}원`,
-    `이번 달 합계: ${sumBy(thisMonth)}원`,
-    `어제 합계: ${sumBy(yesterday)}원`,
-    `어제 내역: ${
-      yesterday.length
-        ? yesterday
-            .map((expense) => `${expense.description} ${expense.amount}원`)
-            .join(", ")
-        : "없음"
-    }`,
-    `지난주 합계: ${sumBy(lastWeek)}원`,
-    `식비로 볼 수 있는 합계: ${sumBy(foodItems)}원`,
-    `식비 내역: ${
-      foodItems.length
-        ? foodItems
-            .map((expense) => `${expense.description} ${expense.amount}원`)
-            .join(", ")
-        : "없음"
-    }`,
+    `전체 합계: ${sumAmount(expenses)}원`,
+    `이번 달 합계: ${sumAmount(thisMonth)}원`,
+    `지난달 합계: ${sumAmount(lastMonth)}원`,
+    `지난달 기간: ${dates.lastMonthStart} ~ ${dates.lastMonthEnd}`,
+    `지난달 내역: ${formatItems(lastMonth)}`,
+    `어제 합계: ${sumAmount(yesterday)}원`,
+    `어제 내역: ${formatItems(yesterday)}`,
+    `지난주 합계: ${sumAmount(lastWeek)}원`,
+    `식비로 볼 수 있는 합계: ${sumAmount(foodItems)}원`,
+    `식비 내역: ${formatItems(foodItems)}`,
     "항목별 합계:",
     descriptionLines || "- 없음",
   ].join("\n");
 }
 
-// 오늘 날짜를 기준으로 이번 달, 어제, 지난주 범위를 만듭니다.
-function getDateContext(today: string) {
-  const todayDate = new Date(`${today}T00:00:00+09:00`);
-  const yesterdayDate = new Date(todayDate);
-  yesterdayDate.setDate(todayDate.getDate() - 1);
+// Gemini가 실패해도 자주 묻는 통계 질문은 서버 계산으로 답합니다.
+function buildComputedStatsReply(
+  message: string,
+  expenses: Expense[],
+  today: string,
+) {
+  const dates = getDateContext(today);
+  const compact = message.replace(/\s/g, "");
+  const thisMonth = filterByRange(expenses, dates.monthStart, today);
+  const lastMonth = filterByRange(
+    expenses,
+    dates.lastMonthStart,
+    dates.lastMonthEnd,
+  );
+  const yesterday = expenses.filter((expense) => expense.date === dates.yesterday);
+  const lastWeek = filterByRange(
+    expenses,
+    dates.lastWeekStart,
+    dates.lastWeekEnd,
+  );
 
-  const day = todayDate.getDay();
-  const daysFromMonday = day === 0 ? 6 : day - 1;
-  const thisMonday = new Date(todayDate);
-  thisMonday.setDate(todayDate.getDate() - daysFromMonday);
+  const describe = (label: string, items: Expense[]) => {
+    if (items.length === 0) {
+      return `${label} 지출은 없습니다.`;
+    }
 
-  const lastMonday = new Date(thisMonday);
-  lastMonday.setDate(thisMonday.getDate() - 7);
-  const lastSunday = new Date(thisMonday);
-  lastSunday.setDate(thisMonday.getDate() - 1);
-
-  const format = (date: Date) =>
-    new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Seoul" }).format(date);
-
-  return {
-    yesterday: format(yesterdayDate),
-    monthStart: `${today.slice(0, 7)}-01`,
-    lastWeekStart: format(lastMonday),
-    lastWeekEnd: format(lastSunday),
+    const details = items
+      .map((expense) => `${expense.description} ${formatWon(expense.amount)}`)
+      .join(", ");
+    return `${label} 총 지출은 ${formatWon(sumAmount(items))}입니다. 내역은 ${details}입니다.`;
   };
+
+  if (/지난달|저번달|전월/.test(compact)) {
+    return describe("지난달", lastMonth);
+  }
+
+  if (/이번달|이달/.test(compact)) {
+    return describe("이번 달", thisMonth);
+  }
+
+  if (/어제/.test(compact)) {
+    return describe("어제", yesterday);
+  }
+
+  if (/지난주|저번주/.test(compact)) {
+    return describe("지난주", lastWeek);
+  }
+
+  if (/전체|총지출|지금까지|모두/.test(compact)) {
+    return describe("전체", expenses);
+  }
+
+  return [
+    `전체 지출은 ${formatWon(sumAmount(expenses))}입니다.`,
+    `이번 달 지출은 ${formatWon(sumAmount(thisMonth))}입니다.`,
+    `지난달 지출은 ${formatWon(sumAmount(lastMonth))}입니다.`,
+  ].join(" ");
 }
 
-// 사용 가능한 모델을 순서대로 호출합니다.
+// 사용 가능한 모델을 순서대로 호출하고, JSON이 아니면 다음 모델을 시도합니다.
 async function generateJsonWithFallback(
   buildModel: (modelName: string) => ReturnType<GoogleGenerativeAI["getGenerativeModel"]>,
   prompt: string,
@@ -200,7 +297,9 @@ async function generateJsonWithFallback(
     try {
       const model = buildModel(modelName);
       const result = await model.generateContent(prompt);
-      return result.response.text();
+      const text = result.response.text();
+      JSON.parse(parseJsonText(text));
+      return text;
     } catch (error) {
       lastError = error;
     }
@@ -242,7 +341,7 @@ function createSaveModel(modelName: string, today: string) {
         },
       },
     },
-    { timeout: 25000 },
+    { timeout: 12000 },
   );
 }
 
@@ -259,6 +358,7 @@ function createQuestionModel(modelName: string, today: string) {
         `오늘 날짜는 ${today} 이고, 시간대는 Asia/Seoul 입니다.`,
         `어제는 ${dates.yesterday} 입니다.`,
         `이번 달은 ${dates.monthStart}부터 ${today}까지입니다.`,
+        `지난달은 ${dates.lastMonthStart}부터 ${dates.lastMonthEnd}까지입니다.`,
         `지난주는 ${dates.lastWeekStart}부터 ${dates.lastWeekEnd}까지입니다.`,
         "전달받은 지출 데이터와 미리 계산된 합계만 보고 질문에 답하세요.",
         "합계는 미리 계산된 숫자를 그대로 사용하세요.",
@@ -277,7 +377,7 @@ function createQuestionModel(modelName: string, today: string) {
         },
       },
     },
-    { timeout: 25000 },
+    { timeout: 12000 },
   );
 }
 
@@ -340,15 +440,23 @@ export async function answerExpenseQuestion(input: {
     "데이터를 분석해서 JSON으로만 답하세요.",
   ].join("\n");
 
-  const text = await generateJsonWithFallback(
-    (modelName) => createQuestionModel(modelName, input.today),
-    prompt,
-  );
-  const parsed = JSON.parse(parseJsonText(text)) as { reply?: unknown };
+  try {
+    const text = await generateJsonWithFallback(
+      (modelName) => createQuestionModel(modelName, input.today),
+      prompt,
+    );
+    const parsed = JSON.parse(parseJsonText(text)) as { reply?: unknown };
 
-  if (typeof parsed.reply === "string" && parsed.reply.trim()) {
-    return parsed.reply.trim();
+    if (typeof parsed.reply === "string" && parsed.reply.trim()) {
+      return parsed.reply.trim();
+    }
+  } catch (error) {
+    // 실제 원인은 서버 로그에만 남기고, 사용자에게는 계산된 통계로 답합니다.
+    console.error(
+      "통계 답변용 Gemini 호출 실패:",
+      error instanceof Error ? error.message : "unknown",
+    );
   }
 
-  return "지금은 통계를 정리하지 못했어요. 질문을 조금 바꿔서 다시 물어봐 주세요.";
+  return buildComputedStatsReply(input.message, input.expenses, input.today);
 }

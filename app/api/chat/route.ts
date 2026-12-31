@@ -7,6 +7,9 @@ import {
 } from "@/lib/gemini";
 import { getExpenses, insertExpense, isValidExpenseDate } from "@/lib/expenses";
 
+// Gemini 응답을 기다릴 수 있도록 이 API의 실행 시간을 넉넉히 둡니다.
+export const maxDuration = 60;
+
 // 한국 날짜 기준으로 오늘 날짜를 YYYY-MM-DD 형식으로 만듭니다.
 function getTodayInKorea() {
   return new Intl.DateTimeFormat("en-CA", {
@@ -107,7 +110,11 @@ export async function POST(request: Request) {
         expense: null,
         expenses,
       });
-    } catch {
+    } catch (error) {
+      console.error(
+        "통계 답변 생성 실패:",
+        error instanceof Error ? error.message : "unknown",
+      );
       return Response.json(
         {
           error:
