@@ -52,7 +52,7 @@ export default function Home() {
       <header className="mx-auto w-full max-w-2xl px-5 pb-2 pt-12 sm:px-6 sm:pt-20">
         <p className="text-sm font-medium text-[#6e6e73]">나의 기록</p>
         <h1 className="mt-3 text-[2.15rem] font-semibold leading-tight tracking-tight text-[#1d1d1f] min-[400px]:text-5xl">
-          나의 AI 가계부
+          나의 스마트 가계부
         </h1>
         <p className="mt-4 max-w-md text-lg leading-8 text-[#6e6e73] sm:text-base sm:leading-7">
           날짜, 금액, 내용을 입력하고 오늘의 지출을 간단하게 기록하세요.
