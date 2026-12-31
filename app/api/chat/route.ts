@@ -5,6 +5,10 @@ import {
   askLedgerAssistant,
   type ChatTurn,
 } from "@/lib/gemini";
+import {
+  classifyCategoryByKeywords,
+  normalizeCategory,
+} from "@/lib/categories";
 import { getExpenses, insertExpense, isValidExpenseDate } from "@/lib/expenses";
 
 // Gemini 응답을 기다릴 수 있도록 이 API의 실행 시간을 넉넉히 둡니다.
@@ -135,7 +139,11 @@ export async function POST(request: Request) {
       history,
       message,
     });
-  } catch {
+  } catch (error) {
+    console.error(
+      "AI 답변 생성 실패:",
+      error instanceof Error ? error.message : "unknown",
+    );
     return Response.json(
       {
         error:
@@ -149,10 +157,15 @@ export async function POST(request: Request) {
     date: assistantResult.date,
     amount: assistantResult.amount,
     description: assistantResult.description,
+    category: assistantResult.category
+      ? normalizeCategory(assistantResult.category)
+      : assistantResult.description
+        ? classifyCategoryByKeywords(assistantResult.description)
+        : "기타",
   };
 
-  // 날짜나 금액을 파악하지 못하면 저장하지 않고 다시 물어봅니다.
-  if (assistantResult.intent === "save" && !canSaveExpense(extracted)) {
+  // 날짜, 금액, 내용이 모두 있으면 intent 문구와 상관없이 저장합니다.
+  if (!canSaveExpense(extracted)) {
     return Response.json({
       reply:
         assistantResult.reply ||
@@ -162,18 +175,11 @@ export async function POST(request: Request) {
     });
   }
 
-  if (assistantResult.intent !== "save") {
-    return Response.json({
-      reply: assistantResult.reply,
-      expense: extracted,
-      expenses,
-    });
-  }
-
   const saveResult = await insertExpense({
     date: extracted.date as string,
     amount: extracted.amount as number,
     description: extracted.description as string,
+    category: extracted.category,
   });
 
   if (saveResult.error) {
@@ -195,10 +201,11 @@ export async function POST(request: Request) {
     date: extracted.date as string,
     amount: extracted.amount as number,
     description: extracted.description as string,
+    category: extracted.category,
   };
 
   return Response.json({
-    reply: `${formatKoreanDate(savedExpense.date)} ${savedExpense.description} ${savedExpense.amount.toLocaleString("ko-KR")}원을 저장했어요!`,
+    reply: `${formatKoreanDate(savedExpense.date)} ${savedExpense.description} ${savedExpense.amount.toLocaleString("ko-KR")}원을 ${savedExpense.category}${savedExpense.category === "교통" || savedExpense.category === "쇼핑" ? "으로" : "로"} 저장했어요!`,
     expense: savedExpense,
     expenses,
   });

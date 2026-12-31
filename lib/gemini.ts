@@ -1,4 +1,9 @@
 import { GoogleGenerativeAI, SchemaType } from "@google/generative-ai";
+import {
+  classifyCategoryByKeywords,
+  normalizeCategory,
+  type ExpenseCategory,
+} from "@/lib/categories";
 import type { Expense } from "@/lib/expenses";
 
 // 대화 한 줄의 형태입니다. 화면과 서버가 같은 모양을 씁니다.
@@ -12,7 +17,21 @@ export type ExtractedExpense = {
   date: string | null;
   amount: number | null;
   description: string | null;
+  category: ExpenseCategory | null;
 };
+
+// 영수증 사진에서 읽어 낸 값입니다.
+export type ReceiptExtraction = {
+  date: string | null;
+  amount: number | null;
+  store: string | null;
+  category: ExpenseCategory | null;
+};
+
+// 텍스트 또는 이미지와 함께 보내는 Gemini 입력입니다.
+type GeminiPrompt =
+  | string
+  | Array<string | { inlineData: { data: string; mimeType: string } }>;
 
 // Gemini 분석 결과입니다. 저장할 값과 사용자에게 보여 줄 말을 함께 담습니다.
 export type LedgerAssistantResult = ExtractedExpense & {
@@ -20,11 +39,11 @@ export type LedgerAssistantResult = ExtractedExpense & {
   intent: "save" | "ask" | "answer";
 };
 
-// 빠른 응답을 위해 가벼운 모델부터 시도합니다.
+// 공식 문서의 안정 Flash-Lite 모델을 먼저 쓰고, 별칭은 마지막 예비로 둡니다.
 const MODEL_CANDIDATES = [
-  "gemini-flash-lite-latest",
   "gemini-3.5-flash-lite",
-  "gemini-flash-latest",
+  "gemini-3.1-flash-lite",
+  "gemini-flash-lite-latest",
 ];
 
 // 서버에서만 Gemini 키를 읽습니다. 브라우저로 키가 나가지 않게 합니다.
@@ -53,10 +72,7 @@ function normalizeResult(value: unknown): LedgerAssistantResult {
       ? data.intent
       : "ask";
 
-  const amount =
-    typeof data.amount === "number" && Number.isFinite(data.amount)
-      ? Math.round(data.amount)
-      : null;
+  const amount = parseAmount(data.amount);
 
   return {
     intent,
@@ -70,12 +86,96 @@ function normalizeResult(value: unknown): LedgerAssistantResult {
       typeof data.description === "string" && data.description.trim()
         ? data.description.trim()
         : null,
+    category: data.category ? normalizeCategory(data.category) : null,
   };
+}
+
+// 숫자나 "12,000원" 같은 글자를 원 단위 정수로 바꿉니다.
+function parseAmount(value: unknown) {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return Math.round(value);
+  }
+
+  if (typeof value === "string") {
+    const digits = value.replace(/[^\d]/g, "");
+    if (digits) {
+      const amount = Number(digits);
+      return Number.isInteger(amount) && amount > 0 ? amount : null;
+    }
+  }
+
+  return null;
 }
 
 // 금액을 1,000원처럼 읽기 쉽게 바꿉니다.
 function formatWon(amount: number) {
   return `${amount.toLocaleString("ko-KR")}원`;
+}
+
+// Gemini가 실패해도 "오늘 점심 12000원"처럼 분명한 문장은 서버에서 읽습니다.
+export function parseExpenseFromMessage(
+  message: string,
+  today: string,
+): ExtractedExpense | null {
+  const compact = message.replace(/\s/g, "");
+  let amount: number | null = null;
+
+  const manMatch = compact.match(/(\d+(?:\.\d+)?)만/);
+  const cheonMatch = compact.match(/(\d+)천/);
+  const wonMatch = message.match(/(\d[\d,]*)\s*원/);
+  const bareMatch = message.match(/(\d{3,})/);
+
+  if (manMatch) {
+    amount = Math.round(Number(manMatch[1]) * 10000);
+  } else if (cheonMatch) {
+    amount = Number(cheonMatch[1]) * 1000;
+  } else if (wonMatch) {
+    amount = Number(wonMatch[1].replace(/,/g, ""));
+  } else if (bareMatch) {
+    amount = Number(bareMatch[1]);
+  }
+
+  if (!amount || !Number.isInteger(amount) || amount <= 0) {
+    return null;
+  }
+
+  let date = today;
+  const isoMatch = message.match(/(\d{4}-\d{2}-\d{2})/);
+  const monthDayMatch = message.match(/(\d{1,2})월\s*(\d{1,2})일/);
+
+  if (isoMatch) {
+    date = isoMatch[1];
+  } else if (monthDayMatch) {
+    const month = monthDayMatch[1].padStart(2, "0");
+    const day = monthDayMatch[2].padStart(2, "0");
+    date = `${today.slice(0, 4)}-${month}-${day}`;
+  } else if (/그저께|그제/.test(compact)) {
+    date = addDays(today, -2);
+  } else if (/어제/.test(compact)) {
+    date = addDays(today, -1);
+  }
+
+  const description = message
+    .replace(/\d{4}-\d{2}-\d{2}/g, " ")
+    .replace(/\d{1,2}월\s*\d{1,2}일/g, " ")
+    .replace(/그저께|그제|어제|오늘/g, " ")
+    .replace(/\d+(?:\.\d+)?\s*만\s*원?/g, " ")
+    .replace(/\d+\s*천\s*원?/g, " ")
+    .replace(/\d[\d,]*\s*원/g, " ")
+    .replace(/\d{3,}/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!description) {
+    return null;
+  }
+
+  return {
+    date,
+    amount,
+    description,
+    category: classifyCategoryByKeywords(description),
+  };
 }
 
 // 지출 목록의 금액을 더합니다.
@@ -125,7 +225,7 @@ function formatExpensesForPrompt(expenses: Expense[]) {
   const lines = expenses
     .map(
       (expense) =>
-        `- ${expense.date} | ${expense.description} | ${expense.amount}원`,
+        `- ${expense.date} | ${expense.category} | ${expense.description} | ${expense.amount}원`,
     )
     .join("\n");
 
@@ -289,7 +389,7 @@ function buildComputedStatsReply(
 // 사용 가능한 모델을 순서대로 호출하고, JSON이 아니면 다음 모델을 시도합니다.
 async function generateJsonWithFallback(
   buildModel: (modelName: string) => ReturnType<GoogleGenerativeAI["getGenerativeModel"]>,
-  prompt: string,
+  prompt: GeminiPrompt,
 ) {
   let lastError: unknown;
 
@@ -319,9 +419,10 @@ function createSaveModel(modelName: string, today: string) {
       systemInstruction: [
         "당신은 한국어로 대화하는 가계부 도우미입니다.",
         `오늘 날짜는 ${today} 이고, 시간대는 Asia/Seoul 입니다.`,
-        "사용자가 지출을 말하면 날짜, 금액, 내용을 JSON으로 추출하세요.",
+        "사용자가 지출을 말하면 날짜, 금액, 내용, 카테고리를 JSON으로 추출하세요.",
         "어제, 그제 같은 상대 날짜는 오늘을 기준으로 YYYY-MM-DD로 바꾸세요.",
         "금액은 원 단위 정수입니다. 2만 원은 20000입니다.",
+        "카테고리는 식비, 교통, 쇼핑, 문화, 기타 중 하나만 고르세요.",
         "날짜, 금액, 내용이 모두 분명하면 intent를 save로 하세요.",
         "날짜나 금액을 파악할 수 없으면 저장하지 말고 intent를 ask로 한 뒤, 부족한 내용을 다시 물어보세요.",
         "답변은 짧고 친절한 한국어로 작성하세요.",
@@ -336,8 +437,9 @@ function createSaveModel(modelName: string, today: string) {
             date: { type: SchemaType.STRING, nullable: true },
             amount: { type: SchemaType.INTEGER, nullable: true },
             description: { type: SchemaType.STRING, nullable: true },
+            category: { type: SchemaType.STRING, nullable: true },
           },
-          required: ["intent", "reply", "date", "amount", "description"],
+          required: ["intent", "reply", "date", "amount", "description", "category"],
         },
       },
     },
@@ -402,15 +504,166 @@ export async function askLedgerAssistant(input: {
     "",
     `사용자: ${input.message}`,
     "",
-    "반드시 JSON으로만 답하세요. 추출 결과는 date, amount, description에 넣으세요.",
+    "반드시 JSON으로만 답하세요. 추출 결과는 date, amount, description, category에 넣으세요.",
   ].join("\n");
 
+  try {
+    const text = await generateJsonWithFallback(
+      (modelName) => createSaveModel(modelName, input.today),
+      prompt,
+    );
+
+    const result = normalizeResult(JSON.parse(parseJsonText(text)));
+    if (!result.category && result.description) {
+      result.category = classifyCategoryByKeywords(result.description);
+    }
+    return result;
+  } catch (error) {
+    // 모델이 모두 실패해도 문장이 분명하면 저장하고, 아니면 다시 물어봅니다.
+    console.error(
+      "지출 분석용 Gemini 호출 실패:",
+      error instanceof Error ? error.message : "unknown",
+    );
+
+    const local = parseExpenseFromMessage(input.message, input.today);
+    if (local) {
+      return {
+        intent: "save",
+        reply: `${local.description} ${formatWon(local.amount ?? 0)}을 저장할 준비가 됐어요.`,
+        ...local,
+      };
+    }
+
+    return {
+      intent: "ask",
+      reply:
+        "날짜, 금액, 내용을 함께 알려 주세요. 예: 오늘 점심 12000원",
+      date: null,
+      amount: null,
+      description: null,
+      category: null,
+    };
+  }
+}
+
+// 한 모델로 영수증 사진을 읽습니다.
+function createReceiptModel(modelName: string, today: string) {
+  const genAI = new GoogleGenerativeAI(getGeminiApiKey());
+  return genAI.getGenerativeModel(
+    {
+      model: modelName,
+      systemInstruction: [
+        "당신은 영수증 사진을 읽는 가계부 도우미입니다.",
+        `오늘 날짜는 ${today} 이고, 시간대는 Asia/Seoul 입니다.`,
+        "사진에서 날짜, 총액, 가게 이름, 카테고리를 JSON으로 추출하세요.",
+        "날짜는 YYYY-MM-DD로 적고, 없으면 오늘 날짜를 쓰세요.",
+        "금액은 원 단위 정수입니다.",
+        "카테고리는 식비, 교통, 쇼핑, 문화, 기타 중 하나만 고르세요.",
+      ].join(" "),
+      generationConfig: {
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: SchemaType.OBJECT,
+          properties: {
+            date: { type: SchemaType.STRING, nullable: true },
+            amount: { type: SchemaType.INTEGER, nullable: true },
+            store: { type: SchemaType.STRING, nullable: true },
+            category: { type: SchemaType.STRING, nullable: true },
+          },
+          required: ["date", "amount", "store", "category"],
+        },
+      },
+    },
+    { timeout: 20000 },
+  );
+}
+
+// 한 모델로 녹음된 음성을 한국어 문장으로 받아 적습니다.
+function createTranscribeModel(modelName: string) {
+  const genAI = new GoogleGenerativeAI(getGeminiApiKey());
+  return genAI.getGenerativeModel(
+    {
+      model: modelName,
+      systemInstruction: [
+        "당신은 한국어 음성을 받아 적는 도우미입니다.",
+        "들리는 말을 그대로 받아 적고, 설명이나 번역은 하지 마세요.",
+        "금액이 들리면 숫자로 적어도 됩니다.",
+      ].join(" "),
+      generationConfig: {
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: SchemaType.OBJECT,
+          properties: {
+            transcript: { type: SchemaType.STRING },
+          },
+          required: ["transcript"],
+        },
+      },
+    },
+    { timeout: 20000 },
+  );
+}
+
+// 녹음 파일에서 사용자가 말한 문장을 추출합니다.
+export async function transcribeSpeechAudio(input: {
+  audioBase64: string;
+  mimeType: string;
+}): Promise<string> {
   const text = await generateJsonWithFallback(
-    (modelName) => createSaveModel(modelName, input.today),
-    prompt,
+    (modelName) => createTranscribeModel(modelName),
+    [
+      {
+        inlineData: {
+          data: input.audioBase64,
+          mimeType: input.mimeType,
+        },
+      },
+      '이 음성을 받아 적고 JSON으로만 답하세요. 예: {"transcript":"오늘 점심 12000원"}',
+    ],
   );
 
-  return normalizeResult(JSON.parse(parseJsonText(text)));
+  const parsed = JSON.parse(parseJsonText(text)) as { transcript?: unknown };
+  return typeof parsed.transcript === "string" ? parsed.transcript.trim() : "";
+}
+
+// 영수증 이미지에서 날짜, 금액, 가게 이름을 추출합니다.
+export async function extractReceiptFromImage(input: {
+  today: string;
+  imageBase64: string;
+  mimeType: string;
+}): Promise<ReceiptExtraction> {
+  const text = await generateJsonWithFallback(
+    (modelName) => createReceiptModel(modelName, input.today),
+    [
+      {
+        inlineData: {
+          data: input.imageBase64,
+          mimeType: input.mimeType,
+        },
+      },
+      "이 영수증에서 날짜, 총액, 가게 이름, 카테고리를 JSON으로만 답하세요.",
+    ],
+  );
+
+  const parsed = JSON.parse(parseJsonText(text)) as Partial<ReceiptExtraction>;
+  const store =
+    typeof parsed.store === "string" && parsed.store.trim()
+      ? parsed.store.trim()
+      : null;
+
+  return {
+    date:
+      typeof parsed.date === "string" && parsed.date.trim()
+        ? parsed.date.trim()
+        : input.today,
+    amount: parseAmount(parsed.amount),
+    store,
+    category: parsed.category
+      ? normalizeCategory(parsed.category)
+      : store
+        ? classifyCategoryByKeywords(store)
+        : "기타",
+  };
 }
 
 // 전체 지출 데이터를 보고 통계 질문에 답합니다.
